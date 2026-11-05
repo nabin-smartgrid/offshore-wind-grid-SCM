@@ -14,13 +14,13 @@ MODEL_VERSION = '0.1.0-education'
 
 @dataclass(frozen=True)
 class Inputs:
-    project: str = '서남해 가상 해상풍력 500 MW'
-    capacity_mw: float = 500.0
-    operating_mw: float = 500.0
-    length_km: float = 65.0
+    project: str = '명량해상풍력 프로젝트 420 MW'
+    capacity_mw: float = 420.0
+    operating_mw: float = 420.0
+    length_km: float = 85.0
     voltage_kv: float = 154.0
     connection: str = 'HVAC'
-    short_circuit_mva: float = 1400.0
+    short_circuit_mva: float = 500.0
     cod: str = '2033-12'
     capacitance_uf_km: float = 0.2
     resistance_ohm_km: float = 0.03
