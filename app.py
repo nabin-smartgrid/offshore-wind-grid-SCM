@@ -1,4 +1,4 @@
-"""WindGrid v0.6 · 해상풍력 계통연계 · 공급망 영향 분석 (Streamlit 단일 파일판)
+"""WindGrid v0.7 · 해상풍력 계통연계 · 공급망 영향 분석 (Streamlit 단일 파일판)
 
 계산은 코드, 해석은 LLM(Gemini).
 필요한 Streamlit Secrets: GEMINI_API_KEY (GEMINI_MODEL은 선택)
@@ -49,6 +49,13 @@ LEAD_DEFAULT = [
     {"품목": "STATCOM", "공급사 그룹": "국내", "업체": "효성중공업, LS일렉트릭", "납기 최소": 30, "납기 최대": 30, "비고": ""},
     {"품목": "STATCOM", "공급사 그룹": "글로벌", "업체": "지멘스, 미쓰비시, GE, 히타치", "납기 최소": 36, "납기 최대": 48, "비고": "36~48개월"},
 ]
+COD_DATE = date(2032, 12, 31)          # 목표 COD 고정
+NEED_BEFORE_COD = {                     # 설치 착수 필요 시점 = 자재 인도 기한 (COD 대비 개월 전)
+    "육상변전소": 36,
+    "해상변전소": 24,
+    "해저케이블": 24,
+    "STATCOM": 24,
+}
 LT = {"ok": "양호", "mid": "주의", "hi": "검토 우선"}
 ICON = {"ok": "🟢", "mid": "🟡", "hi": "🔴"}
 # gemini-2.5-flash는 신규 키에서 404. 404일 때만 아래 순서로 자동 대체.
@@ -127,12 +134,10 @@ with st.sidebar:
     c2.number_input("주파수 (Hz)", min_value=50.0, max_value=60.0, step=10.0, key="f")
     st.caption("C·R·단락용량은 수업용 가정값입니다. 실제 값은 제조사 데이터시트와 한전 계통 검토로 확인합니다.")
     st.header("② 일정 · 공급사 조건")
-    st.session_state.setdefault("order", date(2028, 1, 1))
-    st.session_state.setdefault("cod", date(2031, 12, 1))
-    st.date_input("발주 가능 시점 (NTP)", key="order", help="일 단위는 무시하고 월로 계산합니다.")
-    st.date_input("목표 COD", key="cod")
-    st.session_state.setdefault("buffer", 6)
-    st.number_input("시운전·계통연계 시험 여유 (개월)", min_value=0, max_value=24, step=1, key="buffer")
+    st.session_state.setdefault("order", date(2029, 12, 31))
+    st.date_input("발주 가능 시점", key="order", help="일 단위는 무시하고 월로 계산합니다.")
+    st.markdown(f"**목표 COD:** {COD_DATE:%Y-%m-%d} (고정)")
+    st.caption("설치 필요 시점 (COD 기준): " + " · ".join(f"{k} {v}개월 전" for k, v in NEED_BEFORE_COD.items()))
     st.radio("변전설비 공급사", ["국내", "글로벌"], horizontal=True, key="grp_sub")
     st.radio("STATCOM 공급사", ["국내", "글로벌"], horizontal=True, key="grp_stat")
     st.radio("납기 범위 적용", ["보수적 (최대)", "최소"], horizontal=True, key="lt_mode")
@@ -178,30 +183,39 @@ i_lo, i_hi, _ = lead_of("해저케이블 설치", "공급 후")
 s_lo, s_hi, s_v = lead_of(SUB, st.session_state.grp_sub)
 t_lo, t_hi, t_v = lead_of("STATCOM", st.session_state.grp_stat)
 pick = (lambda lo, hi_: hi_) if conservative else (lambda lo, hi_: lo)
+rng = lambda lo, hi_, plus=False: (f"{lo}" + ("+" if plus else "")) if lo == hi_ else f"{lo}~{hi_}"
 o = mi(st.session_state.order)
-need_by = mi(st.session_state.cod) - int(st.session_state.buffer or 0)
+cod = mi(COD_DATE)
+sub_plus = st.session_state.grp_sub == "글로벌"
+# 인도 기한 = 설치 착수 필요 시점. 변전설비(변압기·GIS·션트 리액터)는 들어가는 변전소의 필요 시점에 연동.
 sched = [
-    dict(품목="해저케이블 공급", 업체=c_v, 시작=o, 개월=pick(c_lo, c_hi), 범위=f"{c_lo}" if c_lo == c_hi else f"{c_lo}~{c_hi}", 경로="해저케이블 공급+설치"),
-    dict(품목="해저케이블 설치", 업체="공급 완료 후", 시작=o + pick(c_lo, c_hi), 개월=pick(i_lo, i_hi), 범위=f"{i_lo}", 경로="해저케이블 공급+설치"),
-    dict(품목=f"변전설비 ({st.session_state.grp_sub})", 업체=s_v, 시작=o, 개월=pick(s_lo, s_hi),
-         범위=f"{s_lo}" + ("+" if st.session_state.grp_sub == "글로벌" else "") if s_lo == s_hi else f"{s_lo}~{s_hi}", 경로="변전설비"),
+    dict(품목="해저케이블 공급", 업체=c_v, 개월=pick(c_lo, c_hi), 범위=rng(c_lo, c_hi), 필요=cod - NEED_BEFORE_COD["해저케이블"],
+         기준=f"케이블 설치 착수 (COD {NEED_BEFORE_COD['해저케이블']}개월 전)"),
+    dict(품목=f"육상변전소 기자재 ({st.session_state.grp_sub})", 업체=s_v, 개월=pick(s_lo, s_hi), 범위=rng(s_lo, s_hi, sub_plus),
+         필요=cod - NEED_BEFORE_COD["육상변전소"], 기준=f"육상변전소 설치 (COD {NEED_BEFORE_COD['육상변전소']}개월 전)"),
+    dict(품목=f"해상변전소 기자재 ({st.session_state.grp_sub})", 업체=s_v, 개월=pick(s_lo, s_hi), 범위=rng(s_lo, s_hi, sub_plus),
+         필요=cod - NEED_BEFORE_COD["해상변전소"], 기준=f"해상변전소 설치 (COD {NEED_BEFORE_COD['해상변전소']}개월 전)"),
 ]
 if need_stat:
-    sched.append(dict(품목=f"STATCOM ({st.session_state.grp_stat})", 업체=t_v, 시작=o, 개월=pick(t_lo, t_hi),
-                      범위=f"{t_lo}" if t_lo == t_hi else f"{t_lo}~{t_hi}", 경로="STATCOM"))
+    sched.append(dict(품목=f"STATCOM ({st.session_state.grp_stat})", 업체=t_v, 개월=pick(t_lo, t_hi), 범위=rng(t_lo, t_hi),
+                      필요=cod - NEED_BEFORE_COD["STATCOM"], 기준=f"STATCOM 설치 (COD {NEED_BEFORE_COD['STATCOM']}개월 전)"))
 for it in sched:
-    it["완료"] = it["시작"] + it["개월"]
-paths = {}
-for it in sched:
-    paths[it["경로"]] = max(paths.get(it["경로"], 0), it["완료"] - o)
-for it in sched:
-    path_total = paths[it["경로"]]
-    it["여유"] = need_by - (o + path_total)
-    it["최종 발주"] = need_by - path_total
-crit_name = max(paths, key=paths.get)
-crit_m = paths[crit_name]
-min_slack = need_by - (o + crit_m)
-latest_order = need_by - crit_m
+    it["시작"] = o
+    it["완료"] = o + it["개월"]
+    it["여유"] = it["필요"] - it["완료"]
+    it["최종 발주"] = it["필요"] - it["개월"]
+# 해저케이블 설치: 공급 완료(또는 설치 착수 필요 시점 중 늦은 날)부터 18개월, COD 이전 완료 확인
+inst_start = max(sched[0]["완료"], sched[0]["필요"])
+inst = dict(품목="해저케이블 설치", 업체="공급 완료 후 설치", 개월=pick(i_lo, i_hi), 범위=rng(i_lo, i_hi),
+            시작=inst_start, 필요=cod, 기준="COD 전 설치 완료")
+inst["완료"] = inst["시작"] + inst["개월"]
+inst["여유"] = cod - inst["완료"]
+inst["최종 발주"] = cod - inst["개월"] - sched[0]["개월"]
+sched.insert(1, inst)
+crit = min(sched, key=lambda it: it["여유"])
+min_slack = crit["여유"]
+latest_order = min(it["최종 발주"] for it in sched)
+first_item = min(sched, key=lambda it: it["최종 발주"])
 
 
 def slack_lv(v):
@@ -209,11 +223,12 @@ def slack_lv(v):
 
 
 sl = slack_lv(min_slack)
-if min_slack < 0:
-    scm_lead = (f"임계 경로는 {crit_name}({crit_m}개월)로, 지금 발주 계획이면 목표 COD보다 {-min_slack}개월 늦습니다. "
-                f"늦어도 {ym(latest_order)}까지 발주해야 합니다.")
+late = [it for it in sched if it["여유"] < 0]
+if late:
+    scm_lead = (f"발주 {ym(o)} 기준으로 {len(late)}개 품목이 설치 필요 시점에 늦습니다. 가장 급한 품목은 {crit['품목']}({crit['여유']:+d}개월)이며, "
+                f"모든 품목을 맞추려면 늦어도 {ym(latest_order)}까지 발주해야 합니다 ({first_item['품목']} 기준).")
 else:
-    scm_lead = f"임계 경로는 {crit_name}({crit_m}개월)이며 여유는 {min_slack}개월, 최종 발주 기한은 {ym(latest_order)}입니다."
+    scm_lead = f"모든 품목이 설치 필요 시점 안에 들어옵니다. 가장 빠듯한 품목은 {crit['품목']}(여유 {crit['여유']}개월), 최종 발주 기한은 {ym(latest_order)}입니다."
 
 # ---------------------------------------------------------------- 상단 결론
 st.markdown(
@@ -228,10 +243,10 @@ k[2].metric("저항손실", f"{fmt(r['loss_pct'], 2)}%", f"{ICON[l]} {fmt(r['los
 k[3].metric("단락비 SCR", fmt(r["scr"], 2), f"{ICON[s]} {LT[s]}", delta_color="off")
 k[4].metric("종합 검토 수준", f"{ICON[worst]} {LT[worst]}")
 k2 = st.columns(4)
-k2[0].metric("임계 경로", f"{crit_m}개월", crit_name, delta_color="off")
-k2[1].metric("최종 발주 기한", ym(latest_order), f"발주 계획 {ym(o)}", delta_color="off")
-k2[2].metric("COD 대비 일정 여유", f"{min_slack:+d}개월", f"{ICON[sl]} {'지연' if min_slack < 0 else '빠듯' if min_slack <= 6 else '여유'}", delta_color="off")
-k2[3].metric("목표 COD", ym(mi(st.session_state.cod)), f"시운전 여유 {int(st.session_state.buffer or 0)}개월 반영", delta_color="off")
+k2[0].metric("가장 급한 품목", crit["품목"].split(" (")[0], f"{ICON[sl]} {crit['여유']:+d}개월", delta_color="off")
+k2[1].metric("최종 발주 기한", ym(latest_order), f"발주 계획 {ym(o)} · {o - latest_order}개월 늦음" if o > latest_order else f"발주 계획 {ym(o)}", delta_color="off")
+k2[2].metric("지연 품목 수", f"{len(late)} / {len(sched)}", f"{ICON[sl]} {'지연 있음' if late else '모두 충족'}", delta_color="off")
+k2[3].metric("목표 COD (고정)", f"{COD_DATE:%Y-%m-%d}", "필요 시점: 육상 36 · 해상 24개월 전", delta_color="off")
 
 tabs = st.tabs(["그래프", "리스크 판정", "기자재 · 공급망", "납기 · 일정", "시나리오 비교", "AI 해석", "계산식 · 한계"])
 
@@ -284,26 +299,29 @@ with tabs[2]:
                 "발주 시점 경쟁 프로젝트와 생산 슬롯이 겹치면 납기가 길어질 수 있어 사전 슬롯 확보(Reservation)·RFI를 조기에 진행하는 것이 핵심입니다.")
 
 with tabs[3]:
-    st.subheader("납기 · 일정: 무엇이 COD를 결정하는가")
-    st.caption(f"발주 {ym(o)} 기준, 목표 COD {ym(mi(st.session_state.cod))}에서 시운전 여유 {int(st.session_state.buffer or 0)}개월을 뺀 {ym(need_by)}까지 설치·인도가 끝나야 합니다.")
-    gdf = pd.DataFrame([{"품목": it["품목"], "시작": pd.Timestamp(year=it["시작"] // 12, month=it["시작"] % 12 + 1, day=1),
-                         "완료": pd.Timestamp(year=it["완료"] // 12, month=it["완료"] % 12 + 1, day=1),
-                         "개월": it["개월"]} for it in sched])
-    gdf["상태"] = [{"ok": "여유", "mid": "빠듯 (6개월 이하)", "hi": "COD 지연"}[slack_lv(it["여유"])] for it in sched]
-    need_ts = pd.Timestamp(year=need_by // 12, month=need_by % 12 + 1, day=1)
-    cod_ts = pd.Timestamp(st.session_state.cod.replace(day=1))
+    st.subheader("납기 · 일정: 설치 필요 시점에 맞출 수 있는가")
+    st.caption(f"발주 {ym(o)} 기준. 각 자재는 들어가는 설비의 설치 착수 시점까지 인도되어야 합니다. "
+               f"변압기·GIS·션트 리액터는 육상변전소(COD {NEED_BEFORE_COD['육상변전소']}개월 전)와 해상변전소(COD {NEED_BEFORE_COD['해상변전소']}개월 전) 일정에 연동됩니다.")
+    to_ts = lambda m: pd.Timestamp(year=m // 12, month=m % 12 + 1, day=1)
+    state_name = {"ok": "여유", "mid": "빠듯 (6개월 이하)", "hi": "지연"}
+    gdf = pd.DataFrame([{"품목": it["품목"], "시작": to_ts(it["시작"]), "완료": to_ts(it["완료"]), "필요": to_ts(it["필요"]),
+                         "개월": it["개월"], "상태": state_name[slack_lv(it["여유"])]} for it in sched])
+    ysort = alt.Y("품목:N", sort=None, title=None)
     bars = alt.Chart(gdf).mark_bar(cornerRadius=4, height=26).encode(
-        y=alt.Y("품목:N", sort=None, title=None), x=alt.X("시작:T", title=None, axis=alt.Axis(format="%Y-%m")), x2="완료:T",
-        color=alt.Color("상태:N", scale=alt.Scale(domain=["여유", "빠듯 (6개월 이하)", "COD 지연"], range=["#1f8a5b", "#c98a00", "#ff7a1a"]),
+        y=ysort, x=alt.X("시작:T", title=None, axis=alt.Axis(format="%Y-%m")), x2="완료:T",
+        color=alt.Color("상태:N", scale=alt.Scale(domain=list(state_name.values()), range=["#1f8a5b", "#c98a00", "#ff7a1a"]),
                         legend=alt.Legend(orient="top", title=None)),
-        tooltip=["품목", "개월", alt.Tooltip("시작:T", format="%Y-%m"), alt.Tooltip("완료:T", format="%Y-%m")])
-    labels = alt.Chart(gdf).mark_text(align="left", dx=6, fontWeight="bold").encode(y=alt.Y("품목:N", sort=None), x="완료:T", text=alt.Text("개월:Q", format="d"))
-    rules = alt.Chart(pd.DataFrame({"t": [need_ts, cod_ts], "n": ["설치 완료 필요", "목표 COD"]})).mark_rule(strokeDash=[5, 4], strokeWidth=2).encode(x="t:T", color=alt.value("#10223a"))
-    rlab = alt.Chart(pd.DataFrame({"t": [need_ts, cod_ts], "n": ["설치 완료 필요", "목표 COD"]})).mark_text(dy=-8, align="left", dx=4, baseline="bottom").encode(x="t:T", y=alt.value(0), text="n:N")
-    st.altair_chart((bars + labels + rules + rlab).properties(height=70 + 46 * len(sched)), width="stretch")
+        tooltip=["품목", "개월", alt.Tooltip("시작:T", format="%Y-%m"), alt.Tooltip("완료:T", format="%Y-%m"), alt.Tooltip("필요:T", title="필요 시점", format="%Y-%m")])
+    labels = alt.Chart(gdf).mark_text(align="left", dx=6, fontWeight="bold").encode(y=ysort, x="완료:T", text=alt.Text("개월:Q", format="d"))
+    need_tick = alt.Chart(gdf).mark_tick(thickness=4, size=36, color="#10223a").encode(y=ysort, x="필요:T")
+    cod_rule = alt.Chart(pd.DataFrame({"t": [to_ts(cod)]})).mark_rule(strokeDash=[5, 4], strokeWidth=2, color="#10223a").encode(x="t:T")
+    cod_lab = alt.Chart(pd.DataFrame({"t": [to_ts(cod)], "n": ["목표 COD"]})).mark_text(dy=-8, align="left", dx=4, baseline="bottom").encode(x="t:T", y=alt.value(0), text="n:N")
+    st.altair_chart((bars + labels + need_tick + cod_rule + cod_lab).properties(height=70 + 46 * len(sched)), width="stretch")
+    st.caption("막대 = 발주부터 인도(설치 완료)까지, 검은 세로 눈금 = 각 품목의 필요 시점, 점선 = 목표 COD.")
     st.dataframe(pd.DataFrame([{"품목": it["품목"], "업체": it["업체"], "납기 (개월)": it["범위"], "적용": it["개월"],
-                                "인도·완료": ym(it["완료"]), "최종 발주 기한": ym(it["최종 발주"]),
-                                "COD 대비 여유": f"{ICON[slack_lv(it['여유'])]} {it['여유']:+d}개월"} for it in sched]),
+                                "인도·완료": ym(it["완료"]), "필요 시점": f"{ym(it['필요'])} · {it['기준']}",
+                                "최종 발주 기한": ym(it["최종 발주"]),
+                                "여유": f"{ICON[slack_lv(it['여유'])]} {it['여유']:+d}개월"} for it in sched]),
                  hide_index=True, width="stretch")
     if not need_stat:
         st.caption("현재 계통 등급에서는 STATCOM이 필수가 아니라 일정에서 뺐습니다. 약계통 시나리오를 고르면 포함됩니다.")
@@ -344,9 +362,10 @@ SCR {r['scr']:.2f} → {LT[s]}
 등급 경계는 수업용 가정이며 공인 기준이 아님.
 
 [납기·일정 (조달 실무 제공 평균 납기, 인용 ID: LEAD)]
-발주 가능 시점 {ym(o)}, 목표 COD {ym(mi(st.session_state.cod))}, 시운전 여유 {int(st.session_state.buffer or 0)}개월 → {ym(need_by)}까지 설치·인도 완료 필요
-{chr(10).join(f"- {it['품목']} / {it['업체']} / 납기 {it['범위']}개월(적용 {it['개월']}) / 완료 {ym(it['완료'])} / 최종 발주 기한 {ym(it['최종 발주'])} / 여유 {it['여유']:+d}개월" for it in sched)}
-임계 경로: {crit_name} {crit_m}개월, 최소 여유 {min_slack:+d}개월, 최종 발주 기한 {ym(latest_order)}
+발주 가능 시점 {ym(o)}, 목표 COD {COD_DATE:%Y-%m-%d} (고정)
+설치 필요 시점(=자재 인도 기한): 육상변전소 COD {NEED_BEFORE_COD["육상변전소"]}개월 전, 해상변전소·해저케이블·STATCOM COD 24개월 전. 변압기·GIS·션트 리액터는 육상·해상변전소 일정에 연동.
+{chr(10).join(f"- {it['품목']} / {it['업체']} / 납기 {it['범위']}개월(적용 {it['개월']}) / 인도·완료 {ym(it['완료'])} / 필요 {ym(it['필요'])} ({it['기준']}) / 최종 발주 기한 {ym(it['최종 발주'])} / 여유 {it['여유']:+d}개월" for it in sched)}
+가장 급한 품목: {crit['품목']} {min_slack:+d}개월, 지연 품목 {len(late)}개, 전체 최종 발주 기한 {ym(latest_order)}
 대안 공급사 납기: 변전설비 국내 {s_lo if st.session_state.grp_sub == "국내" else lead_of(SUB, "국내")[0]} / 글로벌 {lead_of(SUB, "글로벌")[0]}개월 이상, STATCOM 국내 {lead_of("STATCOM", "국내")[0]} / 글로벌 {lead_of("STATCOM", "글로벌")[0]}~{lead_of("STATCOM", "글로벌")[1]}개월
 
 [근거 문서 발췌]
@@ -356,7 +375,7 @@ SCR {r['scr']:.2f} → {LT[s]}
 한국어로, 아래 다섯 제목을 "## 제목" 형식으로 쓰고 각 항목은 "- " 글머리표로 짧게 쓰세요. 전체 420단어 이내.
 ## 핵심 판단
 ## 계통 리스크 해석
-## 기자재·공급망 영향 (임계 경로와 일정 여유 중심)
+## 기자재·공급망 영향 (설치 필요 시점 대비 지연 품목 중심)
 ## 조달 권고 조치 (우선순위 순 3~5개, 발주 기한 포함)
 ## 한계와 추가 확인 사항
 규칙: 각 문장 끝에 근거를 [계산], [LEAD] 또는 [PLAN-2] 같은 문서 ID로 표시. 납기·일정 숫자는 [LEAD] 블록의 값만 쓰고, 가격과 위에 없는 공급사명은 만들지 말고 "확인 필요"로 쓰세요. 숫자는 위 값만 인용하세요. 납기는 실무 평균값이며 확정 견적이 아님을 한 번 밝히세요."""
@@ -421,7 +440,7 @@ def check_ai(text: str) -> list[str]:
         if not any(abs(v - a) <= .02 for a in (r["scr"], 2, 3)):
             issues.append(f"SCR {m.group(1)} 은(는) 계산값 {r['scr']:.2f}와 다릅니다")
     ok_m = {abs(v) for it in sched for v in (it["개월"], it["여유"], *[int(z) for z in re.findall(r"\d+", it["범위"])])}
-    ok_m |= {crit_m, abs(min_slack), int(st.session_state.buffer or 0), c_lo + i_lo, *[int(v) for v in lead_df["납기 최소"]], *[int(v) for v in lead_df["납기 최대"]]}
+    ok_m |= {abs(min_slack), len(late), abs(o - latest_order), *NEED_BEFORE_COD.values(), c_lo + i_lo, *[int(v) for v in lead_df["납기 최소"]], *[int(v) for v in lead_df["납기 최대"]]}
     for m in re.finditer(r"(\d+)\s*개월", text):
         if int(m.group(1)) not in ok_m:
             issues.append(f"{m.group(0)} 은(는) 납기표·일정 계산에 없는 값입니다")
@@ -432,7 +451,7 @@ def check_ai(text: str) -> list[str]:
     return issues
 
 
-fingerprint = json.dumps({**x, "sched": sched, "need_by": need_by}, sort_keys=True, ensure_ascii=False, default=str)
+fingerprint = json.dumps({**x, "sched": sched, "order": o}, sort_keys=True, ensure_ascii=False, default=str)
 with tabs[5]:
     st.subheader("AI 해석 · Gemini")
     key = _secret("GEMINI_API_KEY")
@@ -482,7 +501,7 @@ with tabs[5]:
 <h2>계산 결과</h2><ul><li>충전 무효전력 {r['qc']:.1f} Mvar (회선당 {r['qc_per']:.1f})</li><li>Qc/정격 {r['ratio']:.3f}</li><li>저항손실 {r['loss']:.2f} MW ({r['loss_pct']:.2f}%)</li><li>SCR {r['scr']:.2f}</li></ul>
 <h2>리스크 판정</h2><table><tr><th>지표</th><th>값</th><th>경계</th><th>등급</th></tr>{sc}</table>
 <h2>기자재 · 공급망</h2><table><tr><th>기자재</th><th>우선순위</th><th>조치</th></tr>{eqh}</table>
-<h2>납기 · 일정</h2><p>{e(scm_lead)}</p><table><tr><th>품목</th><th>업체</th><th>납기</th><th>완료</th><th>최종 발주</th><th>여유</th></tr>{"".join(f"<tr><td>{e(it['품목'])}</td><td>{e(it['업체'])}</td><td>{e(it['범위'])}개월</td><td>{ym(it['완료'])}</td><td>{ym(it['최종 발주'])}</td><td>{it['여유']:+d}개월</td></tr>" for it in sched)}</table>
+<h2>납기 · 일정</h2><p>{e(scm_lead)}</p><p>목표 COD {COD_DATE:%Y-%m-%d} (고정) · 발주 {ym(o)}</p><table><tr><th>품목</th><th>업체</th><th>납기</th><th>인도·완료</th><th>필요 시점</th><th>최종 발주</th><th>여유</th></tr>{"".join(f"<tr><td>{e(it['품목'])}</td><td>{e(it['업체'])}</td><td>{e(it['범위'])}개월</td><td>{ym(it['완료'])}</td><td>{ym(it['필요'])}</td><td>{ym(it['최종 발주'])}</td><td>{it['여유']:+d}개월</td></tr>" for it in sched)}</table>
 <h2>{'AI 해석 (' + e(ai['model']) + ', 전문가 검토 전)' if ai_ok else '규칙 기반 요약'}</h2><pre>{body}</pre>
 <p style="color:#4a5d75;font-size:13px">수업용 가정값 기반 간이 모델. 등급 경계는 공인 기준이 아님. 납기는 조달 실무 평균값이며 확정 견적이 아님. 가격은 산출하지 않음.</p>"""
 
@@ -494,9 +513,12 @@ with tabs[6]:
 - 부하전류 저항손실 `P_loss = P² · R · ℓ / (V² · n)` — 역률 1 가정, 충전전류·유전손실·변압기 손실 제외 (전체 송전손실 아님)
 - 단락비 `SCR = 연계점 단락용량 / 정격용량`
 - 등급 경계(Qc/정격 0.2·0.4, 손실 1%·3%, SCR 3·2)는 수업용 가정이며 공인 기술기준이 아님
-- 일정: 완료 = 발주 + 납기, 케이블은 공급 후 설치(순차). 여유 = (COD − 시운전 여유) − 경로 완료. 최종 발주 기한 = (COD − 시운전 여유) − 경로 총 납기
+- 일정: 목표 COD 2032-12-31 고정. 인도 = 발주 + 납기. 필요 시점(설치 착수) = 육상변전소 COD−36개월, 해상변전소·해저케이블·STATCOM COD−24개월
+- 변압기·GIS·션트 리액터는 육상·해상변전소에 각각 들어가므로 해당 변전소 필요 시점에 연동
+- 해저케이블 설치(18개월)는 공급 완료 또는 설치 착수 필요 시점 중 늦은 날부터 시작해 COD 전 완료 여부 확인
+- 여유 = 필요 시점 − 인도(완료). 최종 발주 기한 = 필요 시점 − 납기
 - 납기는 조달 실무 평균값(화면에서 수정 가능)이며 생산 슬롯·물류·인허가 지연은 반영하지 않음
 - 동적 해석(과도 안정도, 고조파, 개폐 서지)은 범위 밖
 """)
 
-st.caption("스마트그리드 개인 프로젝트 · 곽나빈 · 공개 자료 기반 가상 단지 · 계산은 코드, 해석은 LLM · v0.6")
+st.caption("스마트그리드 개인 프로젝트 · 곽나빈 · 공개 자료 기반 가상 단지 · 계산은 코드, 해석은 LLM · v0.7")
