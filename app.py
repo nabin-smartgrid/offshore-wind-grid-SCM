@@ -1,4 +1,4 @@
-"""WindGrid v0.5 · 해상풍력 계통연계 · 공급망 영향 분석 (Streamlit 단일 파일판)
+"""WindGrid v0.6 · 해상풍력 계통연계 · 공급망 영향 분석 (Streamlit 단일 파일판)
 
 계산은 코드, 해석은 LLM(Gemini).
 필요한 Streamlit Secrets: GEMINI_API_KEY (GEMINI_MODEL은 선택)
@@ -39,6 +39,15 @@ DOCS = [
     ("PLAN-5", "관심영역 보고서 §5 한계",
      "정상상태 간이 모델이며 동적 해석은 제외한다. 리드타임·단가는 공개 자료만 사용하며 내부 견적·계약 정보는 쓰지 않는다. "
      "모든 판단에 근거 문서를 인용한다."),
+]
+# 사용자(조달 실무) 제공 평균 납기, 개월. 화면에서 수정 가능.
+LEAD_DEFAULT = [
+    {"품목": "해저케이블 공급", "공급사 그룹": "국내", "업체": "대한전선, LS전선", "납기 최소": 20, "납기 최대": 20, "비고": ""},
+    {"품목": "해저케이블 설치", "공급사 그룹": "공급 후", "업체": "케이블 공급 완료 후 설치", "납기 최소": 18, "납기 최대": 18, "비고": "공급 이후 순차"},
+    {"품목": "변전설비 (션트 리액터·변압기·GIS)", "공급사 그룹": "국내", "업체": "효성중공업, HD현대일렉트릭", "납기 최소": 36, "납기 최대": 36, "비고": ""},
+    {"품목": "변전설비 (션트 리액터·변압기·GIS)", "공급사 그룹": "글로벌", "업체": "지멘스, 미쓰비시, GE", "납기 최소": 40, "납기 최대": 40, "비고": "40개월 이상"},
+    {"품목": "STATCOM", "공급사 그룹": "국내", "업체": "효성중공업, LS일렉트릭", "납기 최소": 30, "납기 최대": 30, "비고": ""},
+    {"품목": "STATCOM", "공급사 그룹": "글로벌", "업체": "지멘스, 미쓰비시, GE, 히타치", "납기 최소": 36, "납기 최대": 48, "비고": "36~48개월"},
 ]
 LT = {"ok": "양호", "mid": "주의", "hi": "검토 우선"}
 ICON = {"ok": "🟢", "mid": "🟡", "hi": "🔴"}
@@ -117,6 +126,16 @@ with st.sidebar:
     c1.number_input("단락용량 (MVA)", min_value=1.0, step=100.0, key="ssc")
     c2.number_input("주파수 (Hz)", min_value=50.0, max_value=60.0, step=10.0, key="f")
     st.caption("C·R·단락용량은 수업용 가정값입니다. 실제 값은 제조사 데이터시트와 한전 계통 검토로 확인합니다.")
+    st.header("② 일정 · 공급사 조건")
+    st.session_state.setdefault("order", date(2028, 1, 1))
+    st.session_state.setdefault("cod", date(2031, 12, 1))
+    st.date_input("발주 가능 시점 (NTP)", key="order", help="일 단위는 무시하고 월로 계산합니다.")
+    st.date_input("목표 COD", key="cod")
+    st.session_state.setdefault("buffer", 6)
+    st.number_input("시운전·계통연계 시험 여유 (개월)", min_value=0, max_value=24, step=1, key="buffer")
+    st.radio("변전설비 공급사", ["국내", "글로벌"], horizontal=True, key="grp_sub")
+    st.radio("STATCOM 공급사", ["국내", "글로벌"], horizontal=True, key="grp_stat")
+    st.radio("납기 범위 적용", ["보수적 (최대)", "최소"], horizontal=True, key="lt_mode")
 
 x = {k: st.session_state[k] for k in ("name", "mw", "km", "kv", "n", "c", "r", "ssc", "f")}
 x["n"] = int(x["n"])
@@ -130,10 +149,77 @@ elif s == "hi":
 else:
     lead = "세 지표 모두 수업용 경계 안쪽이라 표준 사양 확인이 우선입니다."
 
+# ---------------------------------------------------------------- 납기 · 일정
+lead_df = pd.DataFrame(st.session_state.get("lead_table", LEAD_DEFAULT))
+
+
+def mi(d: date) -> int:
+    return d.year * 12 + d.month - 1
+
+
+def ym(m: int) -> str:
+    return f"{m // 12}-{m % 12 + 1:02d}"
+
+
+def lead_of(item: str, grp: str) -> tuple[int, int, str]:
+    row = lead_df[(lead_df["품목"] == item) & (lead_df["공급사 그룹"] == grp)]
+    if row.empty:
+        return 0, 0, "미입력"
+    rr = row.iloc[0]
+    lo, hi_ = int(rr["납기 최소"]), int(max(rr["납기 최대"], rr["납기 최소"]))
+    return lo, hi_, str(rr["업체"])
+
+
+conservative = st.session_state.lt_mode.startswith("보수")
+need_stat = s != "ok" or q == "hi"
+SUB = "변전설비 (션트 리액터·변압기·GIS)"
+c_lo, c_hi, c_v = lead_of("해저케이블 공급", "국내")
+i_lo, i_hi, _ = lead_of("해저케이블 설치", "공급 후")
+s_lo, s_hi, s_v = lead_of(SUB, st.session_state.grp_sub)
+t_lo, t_hi, t_v = lead_of("STATCOM", st.session_state.grp_stat)
+pick = (lambda lo, hi_: hi_) if conservative else (lambda lo, hi_: lo)
+o = mi(st.session_state.order)
+need_by = mi(st.session_state.cod) - int(st.session_state.buffer or 0)
+sched = [
+    dict(품목="해저케이블 공급", 업체=c_v, 시작=o, 개월=pick(c_lo, c_hi), 범위=f"{c_lo}" if c_lo == c_hi else f"{c_lo}~{c_hi}", 경로="해저케이블 공급+설치"),
+    dict(품목="해저케이블 설치", 업체="공급 완료 후", 시작=o + pick(c_lo, c_hi), 개월=pick(i_lo, i_hi), 범위=f"{i_lo}", 경로="해저케이블 공급+설치"),
+    dict(품목=f"변전설비 ({st.session_state.grp_sub})", 업체=s_v, 시작=o, 개월=pick(s_lo, s_hi),
+         범위=f"{s_lo}" + ("+" if st.session_state.grp_sub == "글로벌" else "") if s_lo == s_hi else f"{s_lo}~{s_hi}", 경로="변전설비"),
+]
+if need_stat:
+    sched.append(dict(품목=f"STATCOM ({st.session_state.grp_stat})", 업체=t_v, 시작=o, 개월=pick(t_lo, t_hi),
+                      범위=f"{t_lo}" if t_lo == t_hi else f"{t_lo}~{t_hi}", 경로="STATCOM"))
+for it in sched:
+    it["완료"] = it["시작"] + it["개월"]
+paths = {}
+for it in sched:
+    paths[it["경로"]] = max(paths.get(it["경로"], 0), it["완료"] - o)
+for it in sched:
+    path_total = paths[it["경로"]]
+    it["여유"] = need_by - (o + path_total)
+    it["최종 발주"] = need_by - path_total
+crit_name = max(paths, key=paths.get)
+crit_m = paths[crit_name]
+min_slack = need_by - (o + crit_m)
+latest_order = need_by - crit_m
+
+
+def slack_lv(v):
+    return "hi" if v < 0 else "mid" if v <= 6 else "ok"
+
+
+sl = slack_lv(min_slack)
+if min_slack < 0:
+    scm_lead = (f"임계 경로는 {crit_name}({crit_m}개월)로, 지금 발주 계획이면 목표 COD보다 {-min_slack}개월 늦습니다. "
+                f"늦어도 {ym(latest_order)}까지 발주해야 합니다.")
+else:
+    scm_lead = f"임계 경로는 {crit_name}({crit_m}개월)이며 여유는 {min_slack}개월, 최종 발주 기한은 {ym(latest_order)}입니다."
+
 # ---------------------------------------------------------------- 상단 결론
 st.markdown(
     f"<div class='wg-band'><h1>해상풍력 계통연계 · 공급망 영향 분석</h1>"
-    f"<p>{html.escape(x['name'])} · {x['mw']:,.0f} MW, {x['km']:,.0f} km, {x['kv']} kV {x['n']}회선. {html.escape(lead)}</p></div>",
+    f"<p>{html.escape(x['name'])} · {x['mw']:,.0f} MW, {x['km']:,.0f} km, {x['kv']} kV {x['n']}회선. {html.escape(lead)}</p>"
+    f"<p style='margin-top:8px;font-weight:700'>공급망: {html.escape(scm_lead)}</p></div>",
     unsafe_allow_html=True)
 k = st.columns(5)
 k[0].metric("충전 무효전력 합계", f"{fmt(r['qc'])} Mvar", f"회선당 {fmt(r['qc_per'])}", delta_color="off")
@@ -141,8 +227,13 @@ k[1].metric("Qc ÷ 정격", fmt(r["ratio"], 3), f"{ICON[q]} {LT[q]}", delta_colo
 k[2].metric("저항손실", f"{fmt(r['loss_pct'], 2)}%", f"{ICON[l]} {fmt(r['loss'], 2)} MW", delta_color="off")
 k[3].metric("단락비 SCR", fmt(r["scr"], 2), f"{ICON[s]} {LT[s]}", delta_color="off")
 k[4].metric("종합 검토 수준", f"{ICON[worst]} {LT[worst]}")
+k2 = st.columns(4)
+k2[0].metric("임계 경로", f"{crit_m}개월", crit_name, delta_color="off")
+k2[1].metric("최종 발주 기한", ym(latest_order), f"발주 계획 {ym(o)}", delta_color="off")
+k2[2].metric("COD 대비 일정 여유", f"{min_slack:+d}개월", f"{ICON[sl]} {'지연' if min_slack < 0 else '빠듯' if min_slack <= 6 else '여유'}", delta_color="off")
+k2[3].metric("목표 COD", ym(mi(st.session_state.cod)), f"시운전 여유 {int(st.session_state.buffer or 0)}개월 반영", delta_color="off")
 
-tabs = st.tabs(["그래프", "② 리스크 판정", "③ 기자재 · 공급망", "④ 시나리오 비교", "⑤ AI 해석", "계산식 · 한계"])
+tabs = st.tabs(["그래프", "리스크 판정", "기자재 · 공급망", "납기 · 일정", "시나리오 비교", "AI 해석", "계산식 · 한계"])
 
 # ---------------------------------------------------------------- 그래프
 with tabs[0]:
@@ -170,20 +261,65 @@ screen = [("케이블 충전 무효전력", f"{r['ratio']:.3f} (Qc/MW)", "0.20 /
           ("부하전류 저항손실", f"{r['loss_pct']:.2f}%", "1% / 3%", l),
           ("계통 강도 SCR", f"{r['scr']:.2f}", "3 / 2", s)]
 with tabs[1]:
-    st.subheader("② 계통 리스크 판정")
+    st.subheader("계통 리스크 판정")
     st.caption("코드가 계산하고 규칙으로 등급을 매깁니다. LLM은 관여하지 않습니다.")
     st.dataframe(pd.DataFrame([{"지표": a, "계산값": b, "수업용 경계": c, "등급": f"{ICON[d]} {LT[d]}"} for a, b, c, d in screen]),
                  hide_index=True, width="stretch")
 
 eq = equipment(q, l, s, x)
 with tabs[2]:
-    st.subheader("③ 기자재 · 공급망 영향")
-    st.caption("등급에 따라 먼저 확인할 기자재와 조달 조치입니다. 납기·가격은 산출하지 않습니다.")
-    st.dataframe(pd.DataFrame([{"기자재": a, "우선순위": f"{ICON[b]} {LT[b]}", "조달·설계 조치": c} for a, b, c in eq]),
+    st.subheader("기자재 · 공급망 영향")
+    st.caption("계통 등급이 정한 기자재 우선순위에 공급사별 평균 납기를 붙였습니다. 가격은 산출하지 않습니다.")
+    def lt_txt(name):
+        if name.startswith("션트") or name.startswith("해저케이블 /") or name.startswith("GIS"):
+            d = f"국내 {s_lo}개월 / 글로벌 {lead_of(SUB, '글로벌')[0]}개월 이상"
+            return ("케이블 공급 " + f"{c_lo}개월 + 설치 {i_lo}개월 · " + d) if name.startswith("해저") else d
+        if name.startswith("STATCOM"):
+            g = lead_of("STATCOM", "글로벌")
+            return f"국내 {lead_of('STATCOM', '국내')[0]}개월 / 글로벌 {g[0]}~{g[1]}개월"
+        return "공개 자료 없음 · 확인 필요"
+    st.dataframe(pd.DataFrame([{"기자재": a, "우선순위": f"{ICON[b]} {LT[b]}", "평균 납기": lt_txt(a), "조달·설계 조치": c} for a, b, c in eq]),
                  hide_index=True, width="stretch")
+    st.markdown("**공급사 집중도:** 해저케이블 국내 2개사, 변전설비 국내 2개사, STATCOM 국내 2개사로 공급사가 소수입니다. "
+                "발주 시점 경쟁 프로젝트와 생산 슬롯이 겹치면 납기가 길어질 수 있어 사전 슬롯 확보(Reservation)·RFI를 조기에 진행하는 것이 핵심입니다.")
 
 with tabs[3]:
-    st.subheader("④ 케이블 길이 시나리오 비교")
+    st.subheader("납기 · 일정: 무엇이 COD를 결정하는가")
+    st.caption(f"발주 {ym(o)} 기준, 목표 COD {ym(mi(st.session_state.cod))}에서 시운전 여유 {int(st.session_state.buffer or 0)}개월을 뺀 {ym(need_by)}까지 설치·인도가 끝나야 합니다.")
+    gdf = pd.DataFrame([{"품목": it["품목"], "시작": pd.Timestamp(year=it["시작"] // 12, month=it["시작"] % 12 + 1, day=1),
+                         "완료": pd.Timestamp(year=it["완료"] // 12, month=it["완료"] % 12 + 1, day=1),
+                         "개월": it["개월"]} for it in sched])
+    gdf["상태"] = [{"ok": "여유", "mid": "빠듯 (6개월 이하)", "hi": "COD 지연"}[slack_lv(it["여유"])] for it in sched]
+    need_ts = pd.Timestamp(year=need_by // 12, month=need_by % 12 + 1, day=1)
+    cod_ts = pd.Timestamp(st.session_state.cod.replace(day=1))
+    bars = alt.Chart(gdf).mark_bar(cornerRadius=4, height=26).encode(
+        y=alt.Y("품목:N", sort=None, title=None), x=alt.X("시작:T", title=None, axis=alt.Axis(format="%Y-%m")), x2="완료:T",
+        color=alt.Color("상태:N", scale=alt.Scale(domain=["여유", "빠듯 (6개월 이하)", "COD 지연"], range=["#1f8a5b", "#c98a00", "#ff7a1a"]),
+                        legend=alt.Legend(orient="top", title=None)),
+        tooltip=["품목", "개월", alt.Tooltip("시작:T", format="%Y-%m"), alt.Tooltip("완료:T", format="%Y-%m")])
+    labels = alt.Chart(gdf).mark_text(align="left", dx=6, fontWeight="bold").encode(y=alt.Y("품목:N", sort=None), x="완료:T", text=alt.Text("개월:Q", format="d"))
+    rules = alt.Chart(pd.DataFrame({"t": [need_ts, cod_ts], "n": ["설치 완료 필요", "목표 COD"]})).mark_rule(strokeDash=[5, 4], strokeWidth=2).encode(x="t:T", color=alt.value("#10223a"))
+    rlab = alt.Chart(pd.DataFrame({"t": [need_ts, cod_ts], "n": ["설치 완료 필요", "목표 COD"]})).mark_text(dy=-8, align="left", dx=4, baseline="bottom").encode(x="t:T", y=alt.value(0), text="n:N")
+    st.altair_chart((bars + labels + rules + rlab).properties(height=70 + 46 * len(sched)), width="stretch")
+    st.dataframe(pd.DataFrame([{"품목": it["품목"], "업체": it["업체"], "납기 (개월)": it["범위"], "적용": it["개월"],
+                                "인도·완료": ym(it["완료"]), "최종 발주 기한": ym(it["최종 발주"]),
+                                "COD 대비 여유": f"{ICON[slack_lv(it['여유'])]} {it['여유']:+d}개월"} for it in sched]),
+                 hide_index=True, width="stretch")
+    if not need_stat:
+        st.caption("현재 계통 등급에서는 STATCOM이 필수가 아니라 일정에서 뺐습니다. 약계통 시나리오를 고르면 포함됩니다.")
+    alt_grp = "글로벌" if st.session_state.grp_sub == "국내" else "국내"
+    d_sub = lead_of(SUB, alt_grp)[0] - s_lo
+    st.info(f"변전설비를 {alt_grp} 공급사로 바꾸면 납기가 {abs(d_sub)}개월 {'늘어납니다' if d_sub > 0 else '줄어듭니다'}. "
+            "사이드바에서 공급사와 발주 시점을 바꿔 임계 경로가 어떻게 이동하는지 확인하세요.")
+    with st.expander("납기 기준표 수정 (조달 실무 입력값)"):
+        st.caption("기본값은 조달 실무 경험 기반 평균 납기입니다. 공식 견적이나 계약 조건이 아닙니다.")
+        edited = st.data_editor(lead_df, hide_index=True, width="stretch", disabled=["품목", "공급사 그룹"], key="lead_editor")
+        if st.button("수정한 납기 적용"):
+            st.session_state.lead_table = edited.to_dict("records")
+            st.rerun()
+
+with tabs[4]:
+    st.subheader("케이블 길이 시나리오 비교")
     st.caption("다른 조건은 그대로 두고 길이만 바꿨을 때입니다.")
     rows = []
     for kk in sorted({30, 60, 90, 120, round(x["km"])}):
@@ -207,17 +343,23 @@ def build_prompt() -> str:
 SCR {r['scr']:.2f} → {LT[s]}
 등급 경계는 수업용 가정이며 공인 기준이 아님.
 
+[납기·일정 (조달 실무 제공 평균 납기, 인용 ID: LEAD)]
+발주 가능 시점 {ym(o)}, 목표 COD {ym(mi(st.session_state.cod))}, 시운전 여유 {int(st.session_state.buffer or 0)}개월 → {ym(need_by)}까지 설치·인도 완료 필요
+{chr(10).join(f"- {it['품목']} / {it['업체']} / 납기 {it['범위']}개월(적용 {it['개월']}) / 완료 {ym(it['완료'])} / 최종 발주 기한 {ym(it['최종 발주'])} / 여유 {it['여유']:+d}개월" for it in sched)}
+임계 경로: {crit_name} {crit_m}개월, 최소 여유 {min_slack:+d}개월, 최종 발주 기한 {ym(latest_order)}
+대안 공급사 납기: 변전설비 국내 {s_lo if st.session_state.grp_sub == "국내" else lead_of(SUB, "국내")[0]} / 글로벌 {lead_of(SUB, "글로벌")[0]}개월 이상, STATCOM 국내 {lead_of("STATCOM", "국내")[0]} / 글로벌 {lead_of("STATCOM", "글로벌")[0]}~{lead_of("STATCOM", "글로벌")[1]}개월
+
 [근거 문서 발췌]
 {docs}
 
 [작성 지시]
-한국어로, 아래 다섯 제목을 "## 제목" 형식으로 쓰고 각 항목은 "- " 글머리표로 짧게 쓰세요. 전체 350단어 이내.
+한국어로, 아래 다섯 제목을 "## 제목" 형식으로 쓰고 각 항목은 "- " 글머리표로 짧게 쓰세요. 전체 420단어 이내.
 ## 핵심 판단
 ## 계통 리스크 해석
-## 기자재·공급망 영향
-## 조달 권고 조치 (우선순위 순 3~5개)
+## 기자재·공급망 영향 (임계 경로와 일정 여유 중심)
+## 조달 권고 조치 (우선순위 순 3~5개, 발주 기한 포함)
 ## 한계와 추가 확인 사항
-규칙: 각 문장 끝에 근거를 [계산] 또는 [PLAN-2] 같은 문서 ID로 표시. 위에 없는 납기(개월)·가격·공급사명·COD 지연 기간은 만들지 말고 "확인 필요"로 쓰세요. 숫자는 위 계산값만 인용하세요."""
+규칙: 각 문장 끝에 근거를 [계산], [LEAD] 또는 [PLAN-2] 같은 문서 ID로 표시. 납기·일정 숫자는 [LEAD] 블록의 값만 쓰고, 가격과 위에 없는 공급사명은 만들지 말고 "확인 필요"로 쓰세요. 숫자는 위 값만 인용하세요. 납기는 실무 평균값이며 확정 견적이 아님을 한 번 밝히세요."""
 
 
 def _secret(name: str, default: str = "") -> str:
@@ -278,16 +420,21 @@ def check_ai(text: str) -> list[str]:
             continue
         if not any(abs(v - a) <= .02 for a in (r["scr"], 2, 3)):
             issues.append(f"SCR {m.group(1)} 은(는) 계산값 {r['scr']:.2f}와 다릅니다")
-    known = {"계산", *(d[0] for d in DOCS)}
+    ok_m = {abs(v) for it in sched for v in (it["개월"], it["여유"], *[int(z) for z in re.findall(r"\d+", it["범위"])])}
+    ok_m |= {crit_m, abs(min_slack), int(st.session_state.buffer or 0), c_lo + i_lo, *[int(v) for v in lead_df["납기 최소"]], *[int(v) for v in lead_df["납기 최대"]]}
+    for m in re.finditer(r"(\d+)\s*개월", text):
+        if int(m.group(1)) not in ok_m:
+            issues.append(f"{m.group(0)} 은(는) 납기표·일정 계산에 없는 값입니다")
+    known = {"계산", "LEAD", *(d[0] for d in DOCS)}
     bad = sorted({c for c in re.findall(r"\[([A-Za-z]+-?\d*|계산)\]", text) if c not in known})
     if bad:
         issues.append("등록되지 않은 인용: " + ", ".join(bad))
     return issues
 
 
-fingerprint = json.dumps(x, sort_keys=True, ensure_ascii=False)
-with tabs[4]:
-    st.subheader("⑤ AI 해석 · Gemini")
+fingerprint = json.dumps({**x, "sched": sched, "need_by": need_by}, sort_keys=True, ensure_ascii=False, default=str)
+with tabs[5]:
+    st.subheader("AI 해석 · Gemini")
     key = _secret("GEMINI_API_KEY")
     if key:
         st.success("Gemini API 키 확인됨 (Streamlit Secrets)")
@@ -320,7 +467,7 @@ with tabs[4]:
         if ai:
             st.info("조건이 바뀌었습니다. AI 해석을 다시 생성하세요.")
         st.markdown("**규칙 기반 요약 (LLM 미호출)**")
-        st.write(f"{lead} 저항손실은 {r['loss_pct']:.2f}%({LT[l]}), SCR은 {r['scr']:.2f}({LT[s]})입니다. "
+        st.write(f"{lead} {scm_lead} 저항손실은 {r['loss_pct']:.2f}%({LT[l]}), SCR은 {r['scr']:.2f}({LT[s]})입니다. "
                  "기자재 사양이 확정되기 전에는 발주 수량·가격·납기·COD 영향을 확정하지 않습니다.")
 
     def report_html() -> str:
@@ -335,18 +482,21 @@ with tabs[4]:
 <h2>계산 결과</h2><ul><li>충전 무효전력 {r['qc']:.1f} Mvar (회선당 {r['qc_per']:.1f})</li><li>Qc/정격 {r['ratio']:.3f}</li><li>저항손실 {r['loss']:.2f} MW ({r['loss_pct']:.2f}%)</li><li>SCR {r['scr']:.2f}</li></ul>
 <h2>리스크 판정</h2><table><tr><th>지표</th><th>값</th><th>경계</th><th>등급</th></tr>{sc}</table>
 <h2>기자재 · 공급망</h2><table><tr><th>기자재</th><th>우선순위</th><th>조치</th></tr>{eqh}</table>
+<h2>납기 · 일정</h2><p>{e(scm_lead)}</p><table><tr><th>품목</th><th>업체</th><th>납기</th><th>완료</th><th>최종 발주</th><th>여유</th></tr>{"".join(f"<tr><td>{e(it['품목'])}</td><td>{e(it['업체'])}</td><td>{e(it['범위'])}개월</td><td>{ym(it['완료'])}</td><td>{ym(it['최종 발주'])}</td><td>{it['여유']:+d}개월</td></tr>" for it in sched)}</table>
 <h2>{'AI 해석 (' + e(ai['model']) + ', 전문가 검토 전)' if ai_ok else '규칙 기반 요약'}</h2><pre>{body}</pre>
-<p style="color:#4a5d75;font-size:13px">수업용 가정값 기반 간이 모델. 등급 경계는 공인 기준이 아니며 납기·가격·COD 영향은 산출하지 않음.</p>"""
+<p style="color:#4a5d75;font-size:13px">수업용 가정값 기반 간이 모델. 등급 경계는 공인 기준이 아님. 납기는 조달 실무 평균값이며 확정 견적이 아님. 가격은 산출하지 않음.</p>"""
 
     st.download_button("보고서 저장 (HTML)", report_html(), "windgrid_report.html", "text/html")
 
-with tabs[5]:
+with tabs[6]:
     st.markdown(f"""
 - 충전 무효전력(회선당) `Qc = V² · 2πf · C · ℓ` → 현재 조건에서 회선당 {r['per_km']:.2f} Mvar/km
 - 부하전류 저항손실 `P_loss = P² · R · ℓ / (V² · n)` — 역률 1 가정, 충전전류·유전손실·변압기 손실 제외 (전체 송전손실 아님)
 - 단락비 `SCR = 연계점 단락용량 / 정격용량`
 - 등급 경계(Qc/정격 0.2·0.4, 손실 1%·3%, SCR 3·2)는 수업용 가정이며 공인 기술기준이 아님
+- 일정: 완료 = 발주 + 납기, 케이블은 공급 후 설치(순차). 여유 = (COD − 시운전 여유) − 경로 완료. 최종 발주 기한 = (COD − 시운전 여유) − 경로 총 납기
+- 납기는 조달 실무 평균값(화면에서 수정 가능)이며 생산 슬롯·물류·인허가 지연은 반영하지 않음
 - 동적 해석(과도 안정도, 고조파, 개폐 서지)은 범위 밖
 """)
 
-st.caption("스마트그리드 개인 프로젝트 · 곽나빈 · 공개 자료 기반 가상 단지 · 계산은 코드, 해석은 LLM · v0.5")
+st.caption("스마트그리드 개인 프로젝트 · 곽나빈 · 공개 자료 기반 가상 단지 · 계산은 코드, 해석은 LLM · v0.6")
