@@ -1,4 +1,4 @@
-"""WindGrid v0.7 · 해상풍력 계통연계 · 공급망 영향 분석 (Streamlit 단일 파일판)
+"""WindGrid v0.8 · 해상풍력 계통연계 · 공급망 영향 분석 (Streamlit 단일 파일판)
 
 계산은 코드, 해석은 LLM(Gemini).
 필요한 Streamlit Secrets: GEMINI_API_KEY (GEMINI_MODEL은 선택)
@@ -49,7 +49,7 @@ LEAD_DEFAULT = [
     {"품목": "STATCOM", "공급사 그룹": "국내", "업체": "효성중공업, LS일렉트릭", "납기 최소": 30, "납기 최대": 30, "비고": ""},
     {"품목": "STATCOM", "공급사 그룹": "글로벌", "업체": "지멘스, 미쓰비시, GE, 히타치", "납기 최소": 36, "납기 최대": 48, "비고": "36~48개월"},
 ]
-COD_DATE = date(2032, 12, 31)          # 목표 COD 고정
+DEFAULT_COD = (2033, 12)                # 목표 COD 기본값 (년, 월)
 NEED_BEFORE_COD = {                     # 설치 착수 필요 시점 = 자재 인도 기한 (COD 대비 개월 전)
     "육상변전소": 36,
     "해상변전소": 24,
@@ -136,7 +136,11 @@ with st.sidebar:
     st.header("② 일정 · 공급사 조건")
     st.session_state.setdefault("order", date(2029, 12, 31))
     st.date_input("발주 가능 시점", key="order", help="일 단위는 무시하고 월로 계산합니다.")
-    st.markdown(f"**목표 COD:** {COD_DATE:%Y-%m-%d} (고정)")
+    st.session_state.setdefault("cod_y", DEFAULT_COD[0])
+    st.session_state.setdefault("cod_m", DEFAULT_COD[1])
+    cy, cm = st.columns(2)
+    cy.selectbox("목표 COD 연도", list(range(2028, 2041)), key="cod_y")
+    cm.selectbox("목표 COD 월", list(range(1, 13)), key="cod_m", format_func=lambda m: f"{m}월")
     st.caption("설치 필요 시점 (COD 기준): " + " · ".join(f"{k} {v}개월 전" for k, v in NEED_BEFORE_COD.items()))
     st.radio("변전설비 공급사", ["국내", "글로벌"], horizontal=True, key="grp_sub")
     st.radio("STATCOM 공급사", ["국내", "글로벌"], horizontal=True, key="grp_stat")
@@ -185,7 +189,8 @@ t_lo, t_hi, t_v = lead_of("STATCOM", st.session_state.grp_stat)
 pick = (lambda lo, hi_: hi_) if conservative else (lambda lo, hi_: lo)
 rng = lambda lo, hi_, plus=False: (f"{lo}" + ("+" if plus else "")) if lo == hi_ else f"{lo}~{hi_}"
 o = mi(st.session_state.order)
-cod = mi(COD_DATE)
+cod = st.session_state.cod_y * 12 + st.session_state.cod_m - 1
+COD_TXT = ym(cod)
 sub_plus = st.session_state.grp_sub == "글로벌"
 # 인도 기한 = 설치 착수 필요 시점. 변전설비(변압기·GIS·션트 리액터)는 들어가는 변전소의 필요 시점에 연동.
 sched = [
@@ -246,7 +251,7 @@ k2 = st.columns(4)
 k2[0].metric("가장 급한 품목", crit["품목"].split(" (")[0], f"{ICON[sl]} {crit['여유']:+d}개월", delta_color="off")
 k2[1].metric("최종 발주 기한", ym(latest_order), f"발주 계획 {ym(o)} · {o - latest_order}개월 늦음" if o > latest_order else f"발주 계획 {ym(o)}", delta_color="off")
 k2[2].metric("지연 품목 수", f"{len(late)} / {len(sched)}", f"{ICON[sl]} {'지연 있음' if late else '모두 충족'}", delta_color="off")
-k2[3].metric("목표 COD (고정)", f"{COD_DATE:%Y-%m-%d}", "필요 시점: 육상 36 · 해상 24개월 전", delta_color="off")
+k2[3].metric("목표 COD", COD_TXT, "필요 시점: 육상 36 · 해상 24개월 전", delta_color="off")
 
 tabs = st.tabs(["그래프", "리스크 판정", "기자재 · 공급망", "납기 · 일정", "시나리오 비교", "AI 해석", "계산식 · 한계"])
 
@@ -362,7 +367,7 @@ SCR {r['scr']:.2f} → {LT[s]}
 등급 경계는 수업용 가정이며 공인 기준이 아님.
 
 [납기·일정 (조달 실무 제공 평균 납기, 인용 ID: LEAD)]
-발주 가능 시점 {ym(o)}, 목표 COD {COD_DATE:%Y-%m-%d} (고정)
+발주 가능 시점 {ym(o)}, 목표 COD {COD_TXT}
 설치 필요 시점(=자재 인도 기한): 육상변전소 COD {NEED_BEFORE_COD["육상변전소"]}개월 전, 해상변전소·해저케이블·STATCOM COD 24개월 전. 변압기·GIS·션트 리액터는 육상·해상변전소 일정에 연동.
 {chr(10).join(f"- {it['품목']} / {it['업체']} / 납기 {it['범위']}개월(적용 {it['개월']}) / 인도·완료 {ym(it['완료'])} / 필요 {ym(it['필요'])} ({it['기준']}) / 최종 발주 기한 {ym(it['최종 발주'])} / 여유 {it['여유']:+d}개월" for it in sched)}
 가장 급한 품목: {crit['품목']} {min_slack:+d}개월, 지연 품목 {len(late)}개, 전체 최종 발주 기한 {ym(latest_order)}
@@ -501,7 +506,7 @@ with tabs[5]:
 <h2>계산 결과</h2><ul><li>충전 무효전력 {r['qc']:.1f} Mvar (회선당 {r['qc_per']:.1f})</li><li>Qc/정격 {r['ratio']:.3f}</li><li>저항손실 {r['loss']:.2f} MW ({r['loss_pct']:.2f}%)</li><li>SCR {r['scr']:.2f}</li></ul>
 <h2>리스크 판정</h2><table><tr><th>지표</th><th>값</th><th>경계</th><th>등급</th></tr>{sc}</table>
 <h2>기자재 · 공급망</h2><table><tr><th>기자재</th><th>우선순위</th><th>조치</th></tr>{eqh}</table>
-<h2>납기 · 일정</h2><p>{e(scm_lead)}</p><p>목표 COD {COD_DATE:%Y-%m-%d} (고정) · 발주 {ym(o)}</p><table><tr><th>품목</th><th>업체</th><th>납기</th><th>인도·완료</th><th>필요 시점</th><th>최종 발주</th><th>여유</th></tr>{"".join(f"<tr><td>{e(it['품목'])}</td><td>{e(it['업체'])}</td><td>{e(it['범위'])}개월</td><td>{ym(it['완료'])}</td><td>{ym(it['필요'])}</td><td>{ym(it['최종 발주'])}</td><td>{it['여유']:+d}개월</td></tr>" for it in sched)}</table>
+<h2>납기 · 일정</h2><p>{e(scm_lead)}</p><p>목표 COD {COD_TXT} · 발주 {ym(o)}</p><table><tr><th>품목</th><th>업체</th><th>납기</th><th>인도·완료</th><th>필요 시점</th><th>최종 발주</th><th>여유</th></tr>{"".join(f"<tr><td>{e(it['품목'])}</td><td>{e(it['업체'])}</td><td>{e(it['범위'])}개월</td><td>{ym(it['완료'])}</td><td>{ym(it['필요'])}</td><td>{ym(it['최종 발주'])}</td><td>{it['여유']:+d}개월</td></tr>" for it in sched)}</table>
 <h2>{'AI 해석 (' + e(ai['model']) + ', 전문가 검토 전)' if ai_ok else '규칙 기반 요약'}</h2><pre>{body}</pre>
 <p style="color:#4a5d75;font-size:13px">수업용 가정값 기반 간이 모델. 등급 경계는 공인 기준이 아님. 납기는 조달 실무 평균값이며 확정 견적이 아님. 가격은 산출하지 않음.</p>"""
 
@@ -513,7 +518,7 @@ with tabs[6]:
 - 부하전류 저항손실 `P_loss = P² · R · ℓ / (V² · n)` — 역률 1 가정, 충전전류·유전손실·변압기 손실 제외 (전체 송전손실 아님)
 - 단락비 `SCR = 연계점 단락용량 / 정격용량`
 - 등급 경계(Qc/정격 0.2·0.4, 손실 1%·3%, SCR 3·2)는 수업용 가정이며 공인 기술기준이 아님
-- 일정: 목표 COD 2032-12-31 고정. 인도 = 발주 + 납기. 필요 시점(설치 착수) = 육상변전소 COD−36개월, 해상변전소·해저케이블·STATCOM COD−24개월
+- 일정: 목표 COD는 사이드바에서 년/월 선택 (기본 2033-12). 인도 = 발주 + 납기. 필요 시점(설치 착수) = 육상변전소 COD−36개월, 해상변전소·해저케이블·STATCOM COD−24개월
 - 변압기·GIS·션트 리액터는 육상·해상변전소에 각각 들어가므로 해당 변전소 필요 시점에 연동
 - 해저케이블 설치(18개월)는 공급 완료 또는 설치 착수 필요 시점 중 늦은 날부터 시작해 COD 전 완료 여부 확인
 - 여유 = 필요 시점 − 인도(완료). 최종 발주 기한 = 필요 시점 − 납기
@@ -521,4 +526,4 @@ with tabs[6]:
 - 동적 해석(과도 안정도, 고조파, 개폐 서지)은 범위 밖
 """)
 
-st.caption("스마트그리드 개인 프로젝트 · 곽나빈 · 공개 자료 기반 가상 단지 · 계산은 코드, 해석은 LLM · v0.7")
+st.caption("스마트그리드 개인 프로젝트 · 곽나빈 · 공개 자료 기반 가상 단지 · 계산은 코드, 해석은 LLM · v0.8")
